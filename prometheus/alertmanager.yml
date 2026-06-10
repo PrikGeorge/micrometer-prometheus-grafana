@@ -1,0 +1,159 @@
+# Alertmanager configuration
+
+global:
+  # Время ожидания перед отправкой уведомления (группировка)
+  resolve_timeout: 5m
+  
+  # SMTP настройки для email уведомлений
+  smtp_smarthost: 'smtp.example.com:587'
+  smtp_from: 'alertmanager@example.com'
+  smtp_auth_username: 'alertmanager@example.com'
+  smtp_auth_password: 'your-smtp-password'
+
+# Шаблоны для уведомлений
+templates:
+  - '/etc/alertmanager/templates/*.tmpl'
+
+# Routing tree - как направлять алерты
+route:
+  # Группировка алертов по этим labels
+  group_by: ['alertname', 'severity', 'application']
+  
+  # Время ожидания перед отправкой первого уведомления группы
+  group_wait: 30s
+  
+  # Интервал между уведомлениями одной группы
+  group_interval: 5m
+  
+  # Интервал повторной отправки, если алерт всё ещё активен
+  repeat_interval: 4h
+  
+  # Получатель по умолчанию
+  receiver: 'default-receiver'
+  
+  # Дочерние маршруты для разных severity
+  routes:
+    # Критические алерты - немедленное уведомление
+    - match:
+        severity: critical
+      receiver: 'critical-receiver'
+      group_wait: 10s
+      repeat_interval: 1h
+      continue: true  # Продолжить проверку других routes
+    
+    # Warning алерты
+    - match:
+        severity: warning
+      receiver: 'warning-receiver'
+      group_wait: 1m
+      repeat_interval: 4h
+    
+    # Info алерты - только в рабочее время
+    - match:
+        severity: info
+      receiver: 'info-receiver'
+      group_wait: 5m
+      repeat_interval: 12h
+      # Можно добавить mute_time_intervals для ночного времени
+
+# Receivers - куда отправлять уведомления
+receivers:
+  # Получатель по умолчанию
+  - name: 'default-receiver'
+    email_configs:
+      - to: 'team@example.com'
+        send_resolved: true
+
+  # Критические алерты - Slack + PagerDuty + Email
+  - name: 'critical-receiver'
+    slack_configs:
+      - api_url: 'https://hooks.slack.com/services/YOUR/SLACK/WEBHOOK'
+        channel: '#alerts-critical'
+        username: 'Alertmanager'
+        icon_emoji: ':rotating_light:'
+        title: '{{ .Status | toUpper }}: {{ .CommonAnnotations.summary }}'
+        text: |
+          {{ range .Alerts }}
+          *Alert:* {{ .Labels.alertname }}
+          *Severity:* {{ .Labels.severity }}
+          *Description:* {{ .Annotations.description }}
+          *Details:*
+            {{ range .Labels.SortedPairs }} - {{ .Name }}: {{ .Value }}
+            {{ end }}
+          {{ end }}
+        send_resolved: true
+    
+    # PagerDuty для on-call
+    pagerduty_configs:
+      - service_key: 'your-pagerduty-service-key'
+        send_resolved: true
+    
+    email_configs:
+      - to: 'oncall@example.com'
+        send_resolved: true
+        headers:
+          Subject: '🚨 CRITICAL: {{ .CommonAnnotations.summary }}'
+
+  # Warning алерты - только Slack
+  - name: 'warning-receiver'
+    slack_configs:
+      - api_url: 'https://hooks.slack.com/services/YOUR/SLACK/WEBHOOK'
+        channel: '#alerts-warning'
+        username: 'Alertmanager'
+        icon_emoji: ':warning:'
+        title: '{{ .Status | toUpper }}: {{ .CommonAnnotations.summary }}'
+        text: |
+          {{ range .Alerts }}
+          *Alert:* {{ .Labels.alertname }}
+          *Description:* {{ .Annotations.description }}
+          {{ end }}
+        send_resolved: true
+
+  # Info алерты - только email дайджест
+  - name: 'info-receiver'
+    email_configs:
+      - to: 'team@example.com'
+        send_resolved: false  # Не отправлять resolved для info
+
+# Inhibition rules - подавление менее важных алертов
+inhibit_rules:
+  # ВАЖНО: правило вида "critical подавляет warning с тем же alertname" здесь
+  # НЕ сработало бы: у наших пар разные имена (CriticalHeapUsage vs HighHeapUsage),
+  # а equal: ['alertname'] требует точного совпадения. Поэтому пары задаём явно.
+
+  # Критический heap подавляет предупреждение о heap на том же инстансе
+  - source_match:
+      alertname: 'CriticalHeapUsage'
+    target_match:
+      alertname: 'HighHeapUsage'
+    equal: ['instance']
+
+  # Критический error rate подавляет warning по error rate
+  - source_match:
+      alertname: 'CriticalErrorRate'
+    target_match:
+      alertname: 'HighErrorRate'
+    equal: ['application']
+  
+  # Если приложение down, подавить все остальные алерты от того же instance.
+  # ВАЖНО: у метрики up НЕТ лейбла application, поэтому сопоставляем по instance,
+  # который есть и у up, и у JVM/HTTP-метрик.
+  - source_match:
+      alertname: 'ApplicationDown'
+    target_match_re:
+      alertname: '(HighHeapUsage|CriticalHeapUsage|HighErrorRate|CriticalErrorRate|HighLatency.*|LongGCPauses|HighThreadCount|ConnectionPoolExhausted|HighPoolUtilization|NoRequests)'
+    equal: ['instance']
+
+  # Если Error Budget исчерпан - не дублировать warning
+  - source_match:
+      alertname: 'ErrorBudgetExhausted'
+    target_match:
+      alertname: 'ErrorBudgetHalfConsumed'
+    equal: ['application']
+
+  # Если High Burn Rate - не слать Elevated Burn Rate
+  - source_match:
+      alertname: 'HighErrorBudgetBurn'
+    target_match:
+      alertname: 'ElevatedErrorBudgetBurn'
+    equal: ['application']

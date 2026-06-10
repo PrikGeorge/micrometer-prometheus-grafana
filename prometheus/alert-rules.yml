@@ -1,0 +1,219 @@
+# Prometheus Alert Rules для TODO приложения
+
+groups:
+  - name: jvm_alerts
+    rules:
+      # Алерт на высокое использование Heap.
+      #
+      # ВАЖНО: суммируем по пулам! Запись jvm_memory_used_bytes{area="heap"}
+      # возвращает НЕСКОЛЬКО серий (Eden, Survivor, Old Gen), и деление "в лоб"
+      # сравнивает каждый пул с его собственным максимумом. Eden перед сборкой
+      # заполнен почти на 100% - это норма, а не повод будить дежурного.
+      # Фильтр != -1 отбрасывает пулы без определённого максимума (у G1 это
+      # Eden и Survivor), иначе сумма знаменателя искажается.
+      - alert: HighHeapUsage
+        expr: |
+          sum by (application, instance) (jvm_memory_used_bytes{area="heap"})
+          /
+          sum by (application, instance) (jvm_memory_max_bytes{area="heap"} != -1) > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High JVM Heap Usage (instance {{ $labels.instance }})"
+          description: |
+            JVM Heap usage is above 80% (current value: {{ $value | humanizePercentage }})
+            Application: {{ $labels.application }}
+          runbook_url: "https://wiki.example.com/runbooks/jvm-heap"
+
+      # Алерт на критическое использование Heap
+      - alert: CriticalHeapUsage
+        expr: |
+          sum by (application, instance) (jvm_memory_used_bytes{area="heap"})
+          /
+          sum by (application, instance) (jvm_memory_max_bytes{area="heap"} != -1) > 0.95
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Critical JVM Heap Usage (instance {{ $labels.instance }})"
+          description: |
+            JVM Heap usage is above 95% - OOM imminent! (current: {{ $value | humanizePercentage }})
+            Application: {{ $labels.application }}
+            Consider: увеличить память или проверить утечки
+
+      # Алерт на долгие GC паузы
+      - alert: LongGCPauses
+        expr: |
+          rate(jvm_gc_pause_seconds_sum[5m]) / rate(jvm_gc_pause_seconds_count[5m]) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Long GC pauses detected (instance {{ $labels.instance }})"
+          description: |
+            Average GC pause time is above 500ms
+            GC: {{ $labels.gc }}, Action: {{ $labels.action }}
+            Consider: проверить размер heap, тюнить GC
+
+      # Алерт на большое количество потоков
+      - alert: HighThreadCount
+        expr: jvm_threads_live_threads > 500
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High thread count (instance {{ $labels.instance }})"
+          description: |
+            Thread count is {{ $value }} (threshold: 500)
+            Возможна утечка потоков или thread starvation
+
+  - name: http_alerts
+    rules:
+      # Алерт на высокий Error Rate.
+      # Исключаем /actuator: постоянный self-scrape Prometheus - это поток
+      # быстрых успешных запросов, который "разбавляет" долю ошибок.
+      - alert: HighErrorRate
+        expr: |
+          sum(rate(http_server_requests_seconds_count{status=~"5..", uri!~"/actuator.*"}[5m])) 
+          / 
+          sum(rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High HTTP error rate"
+          description: |
+            Error rate is above 5% (current: {{ $value | humanizePercentage }})
+            Check application logs for details
+
+      # Алерт на критический Error Rate
+      - alert: CriticalErrorRate
+        expr: |
+          sum(rate(http_server_requests_seconds_count{status=~"5..", uri!~"/actuator.*"}[5m])) 
+          / 
+          sum(rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[5m])) > 0.20
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Critical HTTP error rate"
+          description: |
+            Error rate is above 20%! Immediate action required.
+            Check: deployment, dependencies, database
+
+      # Алерт на высокую латентность
+      - alert: HighLatencyP99
+        expr: |
+          histogram_quantile(0.99, sum(rate(http_server_requests_seconds_bucket{uri!~"/actuator.*"}[5m])) by (le)) > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High p99 latency"
+          description: |
+            p99 latency is above 2 seconds (current: {{ $value | printf "%.2f" }}s)
+            Check: slow queries, external calls, resource contention
+
+      # Алерт на отсутствие бизнес-запросов.
+      # ВАЖНО-1: исключаем /actuator, иначе self-scrape Prometheus создаёт
+      # постоянный трафик и алерт никогда не срабатывает.
+      # ВАЖНО-2: sum() по пустому вектору возвращает ПУСТОТУ, а не 0. Если после
+      # рестарта не было ни одного бизнес-запроса, серий не существует - без
+      # "or vector(0)" алерт не сработал бы именно в том случае, ради которого создан.
+      - alert: NoRequests
+        expr: |
+          (sum(rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[5m])) or vector(0)) == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No HTTP requests received"
+          description: |
+            Application is not receiving any requests for 5 minutes
+            Check: load balancer, DNS, application health
+
+  - name: database_alerts
+    rules:
+      # Алерт на исчерпание connection pool
+      - alert: ConnectionPoolExhausted
+        expr: |
+          hikaricp_connections_pending > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Database connection pool has pending requests"
+          description: |
+            {{ $value }} requests waiting for database connection
+            Pool: {{ $labels.pool }}
+            Consider: увеличить pool size или оптимизировать запросы
+
+      # Алерт на высокую утилизацию пула
+      - alert: HighPoolUtilization
+        expr: |
+          hikaricp_connections_active / hikaricp_connections_max > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High database connection pool utilization"
+          description: |
+            Pool utilization is above 80% (current: {{ $value | humanizePercentage }})
+            Pool: {{ $labels.pool }}
+
+  - name: business_alerts
+    rules:
+      # Алерт на аномально высокое создание задач
+      - alert: HighTaskCreationRate
+        expr: |
+          rate(tasks_created_total[5m]) > 100
+        for: 5m
+        labels:
+          severity: info
+        annotations:
+          summary: "Unusually high task creation rate"
+          description: |
+            Tasks are being created at {{ $value | printf "%.1f" }} per second
+            This might indicate automated/bot activity
+
+      # Алерт на остановку обработки задач
+      - alert: NoTasksCompleted
+        expr: |
+          rate(tasks_completed_total[30m]) == 0 and tasks_active_count > 10
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No tasks being completed"
+          description: |
+            No tasks completed in the last 30 minutes while more than 10 tasks are active
+            Possible stuck processing or user issue
+
+  - name: application_alerts
+    rules:
+      # Алерт на недоступность приложения
+      - alert: ApplicationDown
+        expr: up{job="todo-app"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Application is down"
+          description: |
+            TODO application is not responding to Prometheus scrapes
+            Instance: {{ $labels.instance }}
+            Immediate investigation required!
+
+      # Алерт на рестарты приложения
+      - alert: ApplicationRestarted
+        expr: |
+          changes(process_start_time_seconds[15m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Application has restarted"
+          description: |
+            Application was restarted {{ $value }} time(s) in last 15 minutes
+            Check: OOM, crashes, deployment

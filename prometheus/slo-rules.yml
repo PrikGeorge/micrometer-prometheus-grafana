@@ -1,0 +1,192 @@
+# SLO/SLI Recording Rules и Alerts
+#
+# ВАЖНО: все SLI исключают uri=~"/actuator.*". Prometheus сам скрейпит
+# /actuator/prometheus каждые 5 секунд, healthcheck дёргает /actuator/health -
+# это постоянный поток быстрых успешных запросов, который "разбавляет"
+# error rate и latency SLI. SLO - про пользовательский трафик, не про мониторинг.
+
+groups:
+  # Короткие окна - дёшево, пересчитываем часто (evaluation_interval по умолчанию)
+  - name: slo_recording_rules
+    rules:
+      # === Availability SLI ===
+      # Доля успешных запросов (не 5xx)
+      - record: sli:http_availability:ratio_rate5m
+        expr: |
+          sum(rate(http_server_requests_seconds_count{status!~"5..", uri!~"/actuator.*"}[5m])) by (application)
+          /
+          sum(rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[5m])) by (application)
+
+      # Availability за 30 минут (для slow-burn окна)
+      - record: sli:http_availability:ratio_rate30m
+        expr: |
+          sum(rate(http_server_requests_seconds_count{status!~"5..", uri!~"/actuator.*"}[30m])) by (application)
+          /
+          sum(rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[30m])) by (application)
+
+      # Availability за 1 час
+      - record: sli:http_availability:ratio_rate1h
+        expr: |
+          sum(rate(http_server_requests_seconds_count{status!~"5..", uri!~"/actuator.*"}[1h])) by (application)
+          /
+          sum(rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[1h])) by (application)
+
+      # === Latency SLI ===
+      # Доля запросов быстрее 500ms
+      - record: sli:http_latency_500ms:ratio_rate5m
+        expr: |
+          sum(rate(http_server_requests_seconds_bucket{le="0.5", uri!~"/actuator.*"}[5m])) by (application)
+          /
+          sum(rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[5m])) by (application)
+
+      # Доля запросов быстрее 200ms
+      - record: sli:http_latency_200ms:ratio_rate5m
+        expr: |
+          sum(rate(http_server_requests_seconds_bucket{le="0.2", uri!~"/actuator.*"}[5m])) by (application)
+          /
+          sum(rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[5m])) by (application)
+
+      # Доля запросов быстрее 2s
+      - record: sli:http_latency_2s:ratio_rate5m
+        expr: |
+          sum(rate(http_server_requests_seconds_bucket{le="2", uri!~"/actuator.*"}[5m])) by (application)
+          /
+          sum(rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[5m])) by (application)
+
+      # === Burn rate, короткие окна ===
+      # burn rate = во сколько раз текущая скорость расхода бюджета выше допустимой.
+      - record: slo:error_budget:burn_rate_5m
+        expr: (1 - sli:http_availability:ratio_rate5m)  / (1 - 0.999)
+
+      - record: slo:error_budget:burn_rate_30m
+        expr: (1 - sli:http_availability:ratio_rate30m) / (1 - 0.999)
+
+      - record: slo:error_budget:burn_rate_1h
+        expr: (1 - sli:http_availability:ratio_rate1h) / (1 - 0.999)
+
+  # Длинные окна - rate[6h..30d] это дорогие запросы, и пересчитывать их
+  # каждые 15 секунд расточительно.
+  # Раз в минуту более чем достаточно: бюджет за месяц не меняется за 15 секунд.
+  - name: slo_recording_rules_long
+    interval: 1m
+    rules:
+      # Availability за 6 часов (для slow-burn окна)
+      - record: sli:http_availability:ratio_rate6h
+        expr: |
+          sum(rate(http_server_requests_seconds_count{status!~"5..", uri!~"/actuator.*"}[6h])) by (application)
+          /
+          sum(rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[6h])) by (application)
+
+      # Availability за 24 часа
+      - record: sli:http_availability:ratio_rate24h
+        expr: |
+          sum(rate(http_server_requests_seconds_count{status!~"5..", uri!~"/actuator.*"}[24h])) by (application)
+          /
+          sum(rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[24h])) by (application)
+
+      # Availability за 30 дней - окно SLO (требует retention >= 30d).
+      # На свежем стенде rate[30d] считается по фактически доступным данным,
+      # поэтому первые недели бюджет ошибок - оценка, а не факт.
+      - record: sli:http_availability:ratio_rate30d
+        expr: |
+          sum(rate(http_server_requests_seconds_count{status!~"5..", uri!~"/actuator.*"}[30d])) by (application)
+          /
+          sum(rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[30d])) by (application)
+
+      # === Error Budget ===
+      # Оставшийся error budget при SLO 99.9% за ОКНО SLO (30 дней).
+      # ВАЖНО: error budget - накопленная величина за месяц, а НЕ мгновенный
+      # снимок за 5 минут. Поэтому считаем по 30-дневному окну.
+      - record: slo:error_budget:remaining_ratio
+        expr: |
+          1 - (
+            (1 - sli:http_availability:ratio_rate30d)
+            /
+            (1 - 0.999)
+          )
+
+      # Error budget при SLO 99.5% (30 дней)
+      - record: slo:error_budget_995:remaining_ratio
+        expr: |
+          1 - (
+            (1 - sli:http_availability:ratio_rate30d)
+            /
+            (1 - 0.995)
+          )
+
+      - record: slo:error_budget:burn_rate_6h
+        expr: (1 - sli:http_availability:ratio_rate6h) / (1 - 0.999)
+
+  - name: slo_alerts
+    rules:
+      # Fast burn (page): расходуем бюджет очень быстро.
+      # Multi-window: подтверждаем коротким (5m) И длинным (1h) окном,
+      # чтобы убрать ложные срабатывания на единичных всплесках.
+      # 14.4x = месячный бюджет сгорит примерно за 2 дня.
+      - alert: HighErrorBudgetBurn
+        expr: |
+          slo:error_budget:burn_rate_5m > 14.4
+          and
+          slo:error_budget:burn_rate_1h > 14.4
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Fast error budget burn ({{ $labels.application }})"
+          description: |
+            Burn rate > 14.4x подтверждён на окнах 5m и 1h.
+            При таком темпе месячный бюджет 99.9% сгорит за ~2 дня.
+          runbook_url: "https://wiki.example.com/runbooks/slo-breach"
+
+      # Slow burn (ticket): медленная деградация.
+      # 6x подтверждаем окнами 30m И 6h.
+      - alert: ElevatedErrorBudgetBurn
+        expr: |
+          slo:error_budget:burn_rate_30m > 6
+          and
+          slo:error_budget:burn_rate_6h > 6
+        for: 15m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Elevated error budget burn ({{ $labels.application }})"
+          description: |
+            Burn rate > 6x подтверждён на окнах 30m и 6h. Стоит разобраться до эскалации.
+
+      # Error budget exhausted
+      - alert: ErrorBudgetExhausted
+        expr: slo:error_budget:remaining_ratio < 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Error budget exhausted ({{ $labels.application }})"
+          description: |
+            Monthly error budget is exhausted. 
+            Consider: freeze deployments, investigate issues.
+
+      # Warning: 50% budget consumed
+      - alert: ErrorBudgetHalfConsumed
+        expr: slo:error_budget:remaining_ratio < 0.5
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 50% of error budget consumed ({{ $labels.application }})"
+          description: |
+            {{ $value | humanizePercentage }} of error budget remaining.
+
+      # Latency SLO breach
+      - alert: LatencySLOBreach
+        expr: |
+          sli:http_latency_500ms:ratio_rate5m < 0.99
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Latency SLO breach ({{ $labels.application }})"
+          description: |
+            Only {{ $value | humanizePercentage }} of requests are under the 500ms threshold.
+            Target: 99%

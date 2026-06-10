@@ -1,0 +1,54 @@
+# Prometheus конфигурация для мониторинга Spring Boot приложения
+global:
+  scrape_interval: 15s      # Как часто собирать метрики
+  evaluation_interval: 15s  # Как часто выполнять правила алертов
+  external_labels:
+    monitor: 'todo-app-monitor'
+
+# Подключение правил алертов и recording rules
+rule_files:
+  - /etc/prometheus/alert-rules.yml
+  - /etc/prometheus/recording-rules.yml
+  - /etc/prometheus/slo-rules.yml
+
+# Настройка Alertmanager
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - alertmanager:9093
+
+# Конфигурация целей для сбора метрик
+scrape_configs:
+  # Мониторинг самого Prometheus
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
+  # Мониторинг Spring Boot приложения
+  - job_name: 'todo-app'
+    metrics_path: '/actuator/prometheus'
+    scrape_interval: 5s  # Чаще для демонстрации
+    static_configs:
+      - targets: ['app:8080']
+    # Базовая аутентификация (должна совпадать с настройками Spring Security)
+    basic_auth:
+      username: 'prometheus'
+      password: 'prometheus'
+
+  # ПРИМЕЧАНИЕ: отдельный job для локального запуска (host.docker.internal)
+  # намеренно убран. SLO-правила агрегируют только by (application), и если
+  # один и тот же инстанс скрейпится двумя job'ами, RPS и availability
+  # задваиваются. Плюс на Linux host.docker.internal без extra_hosts не
+  # резолвится, и в Targets висит вечно красная цель.
+  # Если нужно скрейпить локально запущенное приложение - раскомментируйте
+  # и остановите контейнер app.
+  #
+  # - job_name: 'todo-app-local'
+  #   metrics_path: '/actuator/prometheus'
+  #   scrape_interval: 5s
+  #   static_configs:
+  #     - targets: ['host.docker.internal:8080']
+  #   basic_auth:
+  #     username: 'prometheus'
+  #     password: 'prometheus'

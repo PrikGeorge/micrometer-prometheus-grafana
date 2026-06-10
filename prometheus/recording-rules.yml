@@ -1,0 +1,92 @@
+# Recording Rules для оптимизации тяжёлых PromQL запросов
+
+groups:
+  - name: http_recording_rules
+    interval: 15s
+    rules:
+      # RPS по приложению
+      - record: job:http_requests:rate5m
+        expr: sum(rate(http_server_requests_seconds_count[5m])) by (job, application)
+
+      # Error rate в процентах
+      - record: job:http_errors:rate5m_ratio
+        expr: |
+          sum(rate(http_server_requests_seconds_count{status=~"5.."}[5m])) by (job, application)
+          /
+          sum(rate(http_server_requests_seconds_count[5m])) by (job, application)
+
+      # p99 латентность
+      - record: job:http_latency:p99_5m
+        expr: |
+          histogram_quantile(0.99, 
+            sum(rate(http_server_requests_seconds_bucket[5m])) by (le, job, application)
+          )
+
+      # p95 латентность
+      - record: job:http_latency:p95_5m
+        expr: |
+          histogram_quantile(0.95, 
+            sum(rate(http_server_requests_seconds_bucket[5m])) by (le, job, application)
+          )
+
+      # p50 латентность (медиана)
+      - record: job:http_latency:p50_5m
+        expr: |
+          histogram_quantile(0.50, 
+            sum(rate(http_server_requests_seconds_bucket[5m])) by (le, job, application)
+          )
+
+  - name: jvm_recording_rules
+    rules:
+      # Heap usage ratio.
+      # Фильтр != -1 обязателен: у пулов без определённого максимума
+      # (например, G1 Eden/Survivor) jvm_memory_max_bytes = -1,
+      # и без фильтра эти -1 портят сумму в знаменателе.
+      - record: job:jvm_heap:usage_ratio
+        expr: |
+          sum(jvm_memory_used_bytes{area="heap"}) by (job, application, instance)
+          /
+          sum(jvm_memory_max_bytes{area="heap"} != -1) by (job, application, instance)
+
+      # GC time ratio (сколько % времени в GC)
+      - record: job:jvm_gc:time_ratio_5m
+        expr: |
+          sum(rate(jvm_gc_pause_seconds_sum[5m])) by (job, application)
+
+      # Non-heap usage
+      - record: job:jvm_nonheap:used_bytes
+        expr: |
+          sum(jvm_memory_used_bytes{area="nonheap"}) by (job, application, instance)
+
+  - name: database_recording_rules
+    rules:
+      # Connection pool utilization
+      - record: job:hikaricp:pool_utilization
+        expr: |
+          hikaricp_connections_active / hikaricp_connections_max
+
+      # Pending connections (ожидающие)
+      - record: job:hikaricp:pending_total
+        expr: |
+          sum(hikaricp_connections_pending) by (job, application, pool)
+
+  - name: business_recording_rules
+    rules:
+      # Task creation rate
+      - record: app:tasks:creation_rate_5m
+        expr: sum(rate(tasks_created_total[5m])) by (application)
+
+      # Task completion rate  
+      - record: app:tasks:completion_rate_5m
+        expr: sum(rate(tasks_completed_total[5m])) by (application)
+
+      # Backlog growth (создание - завершение)
+      - record: app:tasks:backlog_growth_rate_5m
+        expr: |
+          sum(rate(tasks_created_total[5m])) by (application)
+          -
+          sum(rate(tasks_completed_total[5m])) by (application)
+
+      # Active tasks
+      - record: app:tasks:active_total
+        expr: sum(tasks_active_count) by (application)

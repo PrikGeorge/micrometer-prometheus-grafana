@@ -1,0 +1,137 @@
+spring:
+  application:
+    name: todo-monitoring-demo
+
+  # H2 Database configuration
+  datasource:
+    url: jdbc:h2:mem:tododb;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+    # HikariCP настройки для демонстрации метрик connection pool
+    hikari:
+      pool-name: TodoHikariPool
+      maximum-pool-size: 10
+      minimum-idle: 2
+      idle-timeout: 30000
+      connection-timeout: 20000
+      max-lifetime: 1200000
+      # register-mbeans включает JMX MBeans HikariCP.
+      # ВАЖНО: метрики hikaricp_connections_* в Prometheus появляются НЕ из-за этого флага,
+      # а потому что в контексте есть MeterRegistry (Spring Boot подключает их автоматически).
+      register-mbeans: true
+
+  # H2 Console для отладки
+  h2:
+    console:
+      enabled: true
+      path: /h2-console
+
+  # JPA настройки
+  jpa:
+    hibernate:
+      ddl-auto: create-drop
+    show-sql: false
+    properties:
+      hibernate:
+        format_sql: true
+
+  # Пул потоков планировщика: по умолчанию он ОДНОпоточный, и медленный
+  # generateHttpTraffic (синхронные HTTP-вызовы с задержками до ~3с)
+  # блокировал бы generateBusinessTraffic. Два потока - и задачи независимы.
+  task:
+    scheduling:
+      pool:
+        size: 2
+
+# Actuator и метрики - КЛЮЧЕВАЯ КОНФИГУРАЦИЯ
+management:
+  endpoints:
+    web:
+      exposure:
+        # Открываем ТОЛЬКО необходимое. Не добавляйте сюда env, loggers,
+        # heapdump и прочее "на всякий случай": env может содержать секреты,
+        # а роль ADMIN в демо защищена паролем admin/admin.
+        include: health,info,prometheus,metrics
+      base-path: /actuator
+  endpoint:
+    health:
+      show-details: when_authorized
+      probes:
+        enabled: true
+    prometheus:
+      enabled: true
+    metrics:
+      enabled: true
+
+  # Настройки метрик
+  metrics:
+    tags:
+      # Общие теги для всех метрик
+      application: ${spring.application.name}
+      environment: ${ENVIRONMENT:local}
+    distribution:
+      # Публикуем перцентили для HTTP метрик
+      percentiles-histogram:
+        http.server.requests: true
+      percentiles:
+        http.server.requests: 0.5, 0.75, 0.95, 0.99
+      # SLO boundaries -> создают точные бакеты le="..." для SLI-запросов.
+      # Значения должны совпадать с теми, что используются в slo-rules.yml
+      # (le="0.2" -> 200ms, le="0.5" -> 500ms, le="2" -> 2s и т.д.).
+      slo:
+        http.server.requests: 100ms, 200ms, 500ms, 1s, 2s, 5s
+
+  # Prometheus специфичные настройки
+  prometheus:
+    metrics:
+      export:
+        enabled: true
+        # step должен быть >= scrape_interval Prometheus.
+        # В демо scrape = 5s, поэтому держим небольшой step,
+        # иначе step-зависимые статистики обновляются реже, чем идёт scrape.
+        step: 10s
+
+# Логирование
+logging:
+  level:
+    root: INFO
+    com.example.todo: DEBUG
+    org.springframework.web: INFO
+    # Для отладки метрик
+    io.micrometer: DEBUG
+
+# Серверные настройки
+server:
+  port: 8080
+  shutdown: graceful
+
+# Демо-генератор нагрузки (см. DemoTrafficGenerator).
+# По умолчанию выключен; включается в профиле docker, чтобы дашборды сразу ожили.
+demo:
+  traffic:
+    enabled: false
+    base-url: http://localhost:8080
+    interval-ms: 5000
+    http-interval-ms: 2000
+
+---
+# Профиль для Docker
+spring:
+  config:
+    activate:
+      on-profile: docker
+
+  datasource:
+    url: jdbc:h2:mem:tododb;DB_CLOSE_DELAY=-1
+
+# В Docker сразу включаем генератор демонстрационной нагрузки
+demo:
+  traffic:
+    enabled: true
+    base-url: http://localhost:8080
+
+logging:
+  level:
+    root: INFO
+    com.example.todo: INFO
